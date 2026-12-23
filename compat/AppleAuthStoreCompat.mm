@@ -31,6 +31,7 @@
 #include <xpc/xpc.h>
 
 #include "../anisetted/anisetted_http.h"
+#include "compat_policy.h"
 
 #ifndef DYLD_INTERPOSE
 #define DYLD_INTERPOSE(_replacement, _replacee) \
@@ -1814,26 +1815,7 @@ rw_store_should_register_late_hooks_w21(
  */
 #define RW_FP_BOOTSTRAP_UNKNOWN_SERVICE 1102
 
-static inline __attribute__((unused)) bool
-rw_proc_is_fp_guard_only(const char *proc)
-{
-	static const char *const k_procs[] = {
-		"itunescloudd",
-		"amsondevicestoraged",
-		"adprivacyd",
-		"promotedcontentd",
-		"absd",
-	};
-	if (proc == NULL || proc[0] == '\0') {
-		return false;
-	}
-	for (size_t i = 0u; i < sizeof(k_procs) / sizeof(k_procs[0]); i++) {
-		if (strcmp(proc, k_procs[i]) == 0) {
-			return true;
-		}
-	}
-	return false;
-}
+/* rw_proc_is_fp_guard_only() is provided by compat_policy.h */
 
 static inline __attribute__((unused)) bool
 rw_store_proc_wants_fp_guard_w22(bool is_store_proc, bool is_passd, bool is_fp_guard_only)
@@ -2608,28 +2590,7 @@ rw_proc_is_cdpd_only(const char *proc)
 	return proc != NULL && strcmp(proc, "cdpd") == 0;
 }
 
-/*
- * Stage 2B/2C Tier-1 non-ADP iCloud & PCS MasterKey daemons requiring ONLY
- * akpu->cku keychain compat (zero AppStore/Mescal/FairPlay/Anisette/VFX/rehook overhead).
- */
-static inline __attribute__((unused)) bool
-rw_proc_is_icloud_kc_only(const char *proc)
-{
-	if (proc == NULL || proc[0] == '\0') {
-		return false;
-	}
-	return strcmp(proc, "cloudd") == 0 ||
-	       strcmp(proc, "bird") == 0 ||
-	       strcmp(proc, "cloudphotod") == 0 ||
-	       strcmp(proc, "photolibraryd") == 0 ||
-	       strcmp(proc, "dataaccessd") == 0 ||
-	       strcmp(proc, "calaccessd") == 0 ||
-	       strcmp(proc, "com.apple.sbd") == 0 ||
-	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
-	       strcmp(proc, "ckdiscretionaryd") == 0 ||
-	       strcmp(proc, "fileproviderd") == 0 ||
-	       strcmp(proc, "identityservicesd") == 0;
-}
+/* rw_proc_is_icloud_kc_only() is provided by compat_policy.h */
 
 static inline __attribute__((unused)) bool
 rw_cdpd_guard_validate_stat(uint32_t st_mode, int64_t st_size)
@@ -3610,7 +3571,7 @@ rw_anisette_reprov_cooldown_allow(int64_t now_ms, int64_t last_ms, int64_t coold
 /* END RW_V54_AUTH_LOGIC */
 
 #define RW_STORE_CONSOLE_LOG_PRIMARY "/private/var/tmp/store_console.log"
-#define RW_STORE_CONSOLE_LOG_FALLBACK "/private/var/mobile/Library/Caches/com.apple.appstored/redwood_store.log"
+#define RW_STORE_CONSOLE_LOG_FALLBACK "/private/var/mobile/Library/Caches/com.apple.appstored/unixnu_store.log"
 
 static int64_t
 rw_store_log_get_boot_sec(void)
@@ -3954,21 +3915,71 @@ rw_fp_daemon_files_present(void)
 		return cached > 0;
 	}
 	/*
-	 * Check ONLY LaunchDaemon plists: stock read-only APFS still contains
-	 * /usr/sbin/fairplayd.H2 even when launchd has no LaunchDaemon plist to
-	 * register com.apple.fairplayd{,.versioned,.xpc}.
+	 * Check ONLY LaunchDaemon plists (stock read-only APFS still retains
+	 * /usr/sbin/fairplayd* binaries), AND cross-check launchd's disabled.plist:
+	 * on read-only APFS, BootWatchdogPolicy disables fairplayd.{H2,A2} via
+	 * /private/var/db/com.apple.xpc.launchd/disabled.plist while the system
+	 * LaunchDaemon plists remain on the sealed root volume.
 	 */
 	static const char *const k_paths[] = {
 		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
 		"/System/Library/LaunchDaemons/com.apple.fairplayd.plist",
 		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.dev.plist",
 	};
-	bool found = false;
+	static const char *const k_labels[] = {
+		"com.apple.fairplayd.H2",
+		"com.apple.fairplayd.A2",
+		"com.apple.fairplayd",
+		"com.apple.fairplayd.H2.dev",
+	};
+	bool exists[sizeof(k_paths) / sizeof(k_paths[0])];
+	bool any_exists = false;
 	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
-		if (access(k_paths[i], F_OK) == 0) {
-			found = true;
-			break;
+		exists[i] = (access(k_paths[i], F_OK) == 0);
+		if (exists[i]) {
+			any_exists = true;
 		}
+	}
+
+	bool found = false;
+	if (any_exists) {
+		uint8_t stack_buf[8192];
+		uint8_t *heap_buf = NULL;
+		const uint8_t *dis_buf = NULL;
+		size_t dis_len = 0u;
+		int fd = rw_open_retry(RW_LAUNCHD_DISABLED_PLIST_PATH,
+		    O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+		if (fd >= 0) {
+			struct stat st;
+			if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+			    st.st_size > 0 &&
+			    (uint64_t)st.st_size <= (uint64_t)RW_LAUNCHD_DISABLED_PLIST_MAX_BYTES) {
+				size_t target = (size_t)st.st_size;
+				uint8_t *dst = stack_buf;
+				if (target > sizeof(stack_buf)) {
+					heap_buf = (uint8_t *)malloc(target);
+					dst = heap_buf;
+				}
+				if (dst != NULL) {
+					size_t got = 0u;
+					while (got < target) {
+						ssize_t r = read(fd, dst + got, target - got);
+						if (r < 0 && errno == EINTR) continue;
+						if (r <= 0) break;
+						got += (size_t)r;
+					}
+					if (got == target) {
+						dis_buf = dst;
+						dis_len = got;
+					}
+				}
+			}
+			close(fd);
+		}
+		found = rw_fp_daemons_effective_present(
+		    exists, k_labels, sizeof(k_paths) / sizeof(k_paths[0]), dis_buf, dis_len);
+		free(heap_buf);
 	}
 	__atomic_store_n(&g_fp_disk_cache, found ? 1 : -1, __ATOMIC_RELEASE);
 	return found;
@@ -15227,28 +15238,11 @@ unixnu_apple_auth_store_init(void)
 		}
 		return;
 	}
-	g_is_store_proc = g_is_appstore || g_is_accountsd ||
-	    strcmp(g_proc, "appstored") == 0 ||
-	    strcmp(g_proc, "amsaccountsd") == 0 ||
-	    strcmp(g_proc, "amsengagementd") == 0 ||
-	    strcmp(g_proc, "storekitd") == 0 ||
-	    strcmp(g_proc, "jetpackassetd") == 0 ||
-	    strcmp(g_proc, "itunesstored") == 0;
+	g_is_store_proc = rw_proc_is_store_proc(g_proc);
 	if (rw_store_proc_needs_storefront(g_is_store_proc)) {
 		rw_load_storefront();
 	}
-	g_needs_kc_compat = g_is_akd || g_is_accountsd || g_is_appleaccountd ||
-	    g_is_appstore ||
-	    strcmp(g_proc, "Family") == 0 ||
-	    strcmp(g_proc, "Setup") == 0 ||
-	    strcmp(g_proc, "PurpleBuddy") == 0 ||
-	    strcmp(g_proc, "ind") == 0 ||
-	    strcmp(g_proc, "familycircled") == 0 ||
-	    strcmp(g_proc, "itunesstored") == 0 ||
-	    strcmp(g_proc, "appstored") == 0 ||
-	    strcmp(g_proc, "amsaccountsd") == 0 ||
-	    strcmp(g_proc, "amsengagementd") == 0 ||
-	    strcmp(g_proc, "storekitd") == 0;
+	g_needs_kc_compat = rw_proc_needs_kc_compat(g_proc);
 
 	rw_install_all_objc_hooks();
 	if (g_wants_vfx) {

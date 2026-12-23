@@ -2,6 +2,7 @@
 // Host ASan+UBSan unit tests for anisetted/fpdec.c + byte-exact parity with
 // kernel-pager/FairPlayPagerCore.h.
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,6 +105,28 @@ int main(void) {
     assert(fuxi_fpdec_count_creds(dir) == 1u);
     assert(unlink(saved) == 0);
     assert(rmdir(dir) == 0);
+
+    // 7. Backend selection & AUTO -> OFFLINE fallback policy
+    assert(rw_fpdec_resolve_backend(NULL) == RW_FPDEC_BACKEND_AUTO);
+    assert(rw_fpdec_resolve_backend("") == RW_FPDEC_BACKEND_AUTO);
+    assert(rw_fpdec_resolve_backend("auto") == RW_FPDEC_BACKEND_AUTO);
+    assert(rw_fpdec_resolve_backend("AUTO") == RW_FPDEC_BACKEND_AUTO);
+    assert(rw_fpdec_resolve_backend("offline") == RW_FPDEC_BACKEND_OFFLINE);
+    assert(rw_fpdec_resolve_backend("OFFLINE") == RW_FPDEC_BACKEND_OFFLINE);
+    assert(rw_fpdec_resolve_backend("kernel") == RW_FPDEC_BACKEND_KERNEL);
+    assert(rw_fpdec_resolve_backend("KERNEL") == RW_FPDEC_BACKEND_KERNEL);
+    assert(rw_fpdec_resolve_backend("unknown") == RW_FPDEC_BACKEND_AUTO);
+
+    assert(rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_AUTO, false, ENOENT, 0u));
+    assert(rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_AUTO, true, ENXIO, 0u));
+    assert(rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_AUTO, true, ENODEV, 0u));
+    assert(rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_AUTO, true, ENOTTY, 0u));
+    assert(!rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_AUTO, true, ENXIO, 1u));
+    assert(!rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_AUTO, true, ENOMEM, 0u));
+    assert(!rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_AUTO, true, E2BIG, 0u));
+    assert(!rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_KERNEL, false, ENOENT, 0u));
+    assert(!rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_KERNEL, true, ENXIO, 0u));
+    assert(!rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_OFFLINE, false, ENOENT, 0u));
 
     puts("PASS: test_fpdec_crypto");
     return 0;
