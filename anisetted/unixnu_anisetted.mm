@@ -543,7 +543,7 @@ st_read(SSLConnectionRef conn, void *data, size_t *len)
         else if (errno == EINTR) continue;
         else if (errno == EAGAIN || errno == EWOULDBLOCK) {
             *len = got;
-            return got > 0 ? noErr : errSSLClosedAbort;
+            return got > 0 ? (OSStatus)noErr : (OSStatus)errSSLClosedAbort;
         } else {
             *len = got;
             return errSSLClosedAbort;
@@ -1965,7 +1965,7 @@ struct UnixnuFpdecWatcher {
     rw_fpdec_err_t decrypt_bundle_sync(const char *raw_bundle_path, rw_fpdec_stats_t *st_out) {
         char norm[1024];
         if (!rw_fpdec_normalize_bundle_path(apps_root.c_str(), raw_bundle_path, norm, sizeof(norm))) {
-            return RW_FPDEC_ERR_INVALID;
+            return RW_FPDEC_ERR_INVALID_ARG;
         }
         pthread_mutex_lock(&scan_mu);
         (void)sync_armed_marker();
