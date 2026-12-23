@@ -55,6 +55,34 @@ def main() -> None:
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     tbd = out / 'libMobileGestalt.tbd'
     tbd.write_text(MOBILE_GESTALT_TBD, encoding='utf-8')
+    extra_tbds = [tbd]
+
+    # iPhoneOS SDK public headers mark xpc_connection_create_mach_service unavailable and
+    # may omit SPI bootstrap/xpc symbols from libSystem.B.tbd; bind any missing ones directly
+    # to /usr/lib/system/libxpc.dylib via a two-level TAPI stub.
+    sdk_tbd_text = ''
+    for rel in ('usr/lib/libSystem.B.tbd', 'usr/lib/system/libxpc.tbd'):
+        cand = Path(sdk) / rel
+        if cand.is_file():
+            sdk_tbd_text += cand.read_text(encoding='utf-8', errors='ignore')
+    xpc_spi_syms = [
+        sym for sym in ('_bootstrap_look_up', '_bootstrap_look_up2', '_xpc_connection_create_mach_service')
+        if sym not in sdk_tbd_text
+    ]
+    if xpc_spi_syms:
+        xpc_tbd = out / 'libxpc_spi.tbd'
+        xpc_tbd.write_text(
+            '--- !tapi-tbd\n'
+            'tbd-version:     4\n'
+            'targets:         [ arm64-ios, arm64e-ios ]\n'
+            "install-name:    '/usr/lib/system/libxpc.dylib'\n"
+            'exports:\n'
+            '  - targets:         [ arm64-ios, arm64e-ios ]\n'
+            f'    symbols:         [ {", ".join(xpc_spi_syms)} ]\n'
+            '...\n',
+            encoding='utf-8',
+        )
+        extra_tbds.append(xpc_tbd)
 
     lib_dir = out / 'lib'
     lib_dir.mkdir(parents=True, exist_ok=True)
@@ -71,13 +99,14 @@ def main() -> None:
         '-Wl,-not_for_dyld_shared_cache',
         '-install_name', '/usr/lib/libunixnu_apple_auth_store.dylib',
         f'-I{ROOT / "anisetted"}',
-        str(src), str(tbd),
+        str(src), *(str(p) for p in extra_tbds),
         '-framework', 'Foundation',
         '-framework', 'Security',
         '-o', str(dylib),
     ], check=True)
     dylib.chmod(0o755)
-    tbd.unlink(missing_ok=True)
+    for p in extra_tbds:
+        p.unlink(missing_ok=True)
 
     subprocess.run([
         'codesign', '--force', '--sign', '-',

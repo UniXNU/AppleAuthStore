@@ -53,6 +53,9 @@
 extern "C" {
 int bootstrap_look_up(uint32_t bp, const char *service_name, uint32_t *sp);
 int bootstrap_look_up2(uint32_t bp, const char *service_name, uint32_t *sp, pid_t target_pid, uint64_t flags);
+xpc_connection_t unixnu_orig_xpc_connection_create_mach_service(
+    const char *name, dispatch_queue_t targetq, uint64_t flags)
+    XPC_RETURNS_RETAINED __asm__("_xpc_connection_create_mach_service");
 CFTypeRef MGCopyAnswer(CFStringRef key);
 Boolean MGGetBoolAnswer(CFStringRef key);
 SInt32 MGGetSInt32Answer(CFStringRef key, SInt32 defaultVal);
@@ -4770,7 +4773,7 @@ hook_fp_bootstrap_look_up2(uint32_t bp, const char *service_name, uint32_t *sp,
 	return bootstrap_look_up2(bp, service_name, sp, target_pid, flags);
 }
 
-static xpc_connection_t
+static XPC_RETURNS_RETAINED xpc_connection_t
 hook_fp_xpc_create_mach(const char *name, dispatch_queue_t targetq, uint64_t flags)
 {
 	if (__atomic_load_n(&g_fp_ipc_active, __ATOMIC_ACQUIRE) &&
@@ -4803,12 +4806,12 @@ hook_fp_xpc_create_mach(const char *name, dispatch_queue_t targetq, uint64_t fla
 			return client;
 		}
 	}
-	return xpc_connection_create_mach_service(name, targetq, flags);
+	return unixnu_orig_xpc_connection_create_mach_service(name, targetq, flags);
 }
 
 DYLD_INTERPOSE(hook_fp_bootstrap_look_up, bootstrap_look_up);
 DYLD_INTERPOSE(hook_fp_bootstrap_look_up2, bootstrap_look_up2);
-DYLD_INTERPOSE(hook_fp_xpc_create_mach, xpc_connection_create_mach_service);
+DYLD_INTERPOSE(hook_fp_xpc_create_mach, unixnu_orig_xpc_connection_create_mach_service);
 
 static void
 install_fp_ipc_hooks(void)

@@ -83,8 +83,12 @@ def cdhash_of(binary: Path) -> str:
 
 def download_verified(url: str, dest: Path, expected_sha256: str) -> None:
     req = urllib.request.Request(url, headers={'User-Agent': 'UniXNU-AppleAuthStore/1.0'})
-    with urllib.request.urlopen(req, timeout=120) as resp, dest.open('wb') as out:
-        shutil.copyfileobj(resp, out)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp, dest.open('wb') as out:
+            shutil.copyfileobj(resp, out)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        subprocess.run(['curl', '-fsSL', '--retry', '3', '-o', str(dest), url], check=True)
     actual = hashlib.sha256(dest.read_bytes()).hexdigest()
     if expected_sha256 and actual != expected_sha256:
         raise SystemExit(f'SHA-256 mismatch for {url}: got {actual}, expected {expected_sha256}')
@@ -102,26 +106,34 @@ def build_mbedcrypto(work: Path, sdk: str, target: str, out_lib: Path, out_inc: 
         raise SystemExit(f'Unexpected mbedtls tarball layout in {src_root}')
     mbed_dir = subdirs[0]
 
-    wrapper = work / 'ios-arm64e-clang'
-    wrapper.write_text(IOS_ARM64E_CC_WRAPPER, encoding='utf-8')
-    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    clang = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', 'clang'], text=True).strip()
+    ar = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', 'ar'], text=True).strip()
+    ranlib = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', 'ranlib'], text=True).strip()
 
     build_dir = work / 'mbedtls-build'
-    env = dict(os.environ, IOS_SDK=sdk, IOS_TARGET=target)
     gen = ['-G', 'Ninja'] if shutil.which('ninja') else []
+    c_flags = f'-target {target} -isysroot {sdk} -Os -fstack-protector-strong'
     subprocess.run([
         'cmake', '-S', str(mbed_dir), '-B', str(build_dir), *gen,
         '-DCMAKE_BUILD_TYPE=Release',
         '-DCMAKE_SYSTEM_NAME=Darwin',
-        f'-DCMAKE_C_COMPILER={wrapper}',
+        '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
+        f'-DCMAKE_C_COMPILER={clang}',
+        f'-DCMAKE_AR={ar}',
+        f'-DCMAKE_RANLIB={ranlib}',
+        f'-DCMAKE_OSX_SYSROOT={sdk}',
+        '-DCMAKE_OSX_ARCHITECTURES=arm64e',
+        '-DCMAKE_OSX_DEPLOYMENT_TARGET=',
+        f'-DCMAKE_C_FLAGS={c_flags}',
         '-DENABLE_TESTING=OFF',
         '-DENABLE_PROGRAMS=OFF',
         '-DUSE_SHARED_MBEDTLS_LIBRARY=OFF',
         '-DUSE_STATIC_MBEDTLS_LIBRARY=ON',
-    ], env=env, check=True)
+        '-DMBEDTLS_FATAL_WARNINGS=OFF',
+    ], check=True)
 
     jobs = str(os.cpu_count() or 4)
-    subprocess.run(['cmake', '--build', str(build_dir), '--target', 'mbedcrypto', '--parallel', jobs], env=env, check=True)
+    subprocess.run(['cmake', '--build', str(build_dir), '--target', 'mbedcrypto', '--parallel', jobs], check=True)
 
     built_lib = build_dir / 'library/libmbedcrypto.a'
     if not built_lib.is_file():
@@ -281,7 +293,7 @@ def main() -> None:
         '-target', args.target,
         '-isysroot', sdk,
         '-std=c++20', '-O2', '-g0', '-fobjc-arc',
-        '-Wall', '-Wextra', '-Wno-unused-function',
+        '-Wall', '-Wextra', '-Wno-unused-function', '-Wno-deprecated-declarations',
         '-DAPPLE_AUTH_STATIC_DEFINE',
         f'-I{ani_dir}',
         f'-I{aa_inc}',
