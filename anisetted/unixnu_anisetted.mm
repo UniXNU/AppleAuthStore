@@ -1625,6 +1625,7 @@ absinthe_relay_load(char *host_out, size_t host_cap, uint16_t *port_out)
     if (host_out && host_cap > 0u) host_out[0] = '\0';
     if (port_out) *port_out = 16969u;
     static const char *const kPaths[] = {
+        "/private/var/db/unixnu-auth/absinthe-relay.txt",
         "/private/var/db/fuxi-absinthe-relay.txt",
         "/private/var/ngpu/etc/absinthe-relay.txt",
     };

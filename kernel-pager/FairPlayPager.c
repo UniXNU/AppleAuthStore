@@ -289,6 +289,15 @@ unixnu_fp_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
 			return EPERM;
 		}
 		struct unixnu_fp_reg_req *req = (struct unixnu_fp_reg_req *)data;
+		if (!g_fp_hook_installed) {
+			/*
+			 * Refuse registration when unixnu-fp-pager=0 so RW_FPDEC_BACKEND_AUTO
+			 * detects the inactive pager via ENXIO and falls back cleanly to
+			 * offline decryption instead of leaving an unlaunchable cryptid=1 binary.
+			 */
+			unixnu_fp_secure_zero(req->work16, sizeof(req->work16));
+			return ENXIO;
+		}
 		int32_t vrc = unixnu_fp_validate_reg_req(req);
 		if (vrc != UNIXNU_FP_OK) {
 			unixnu_fp_secure_zero(req->work16, sizeof(req->work16));

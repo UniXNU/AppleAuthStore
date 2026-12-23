@@ -3345,6 +3345,35 @@ slice_offset_is_encrypted(const rw_fpdec_macho_t *macho, uint64_t off, uint64_t 
 	return false;
 }
 
+rw_fpdec_backend_t
+rw_fpdec_resolve_backend(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return RW_FPDEC_BACKEND_AUTO;
+	}
+	if (strcmp(env_val, "offline") == 0 || strcmp(env_val, "OFFLINE") == 0 || strcmp(env_val, "2") == 0) {
+		return RW_FPDEC_BACKEND_OFFLINE;
+	}
+	if (strcmp(env_val, "kernel") == 0 || strcmp(env_val, "KERNEL") == 0 || strcmp(env_val, "1") == 0) {
+		return RW_FPDEC_BACKEND_KERNEL;
+	}
+	return RW_FPDEC_BACKEND_AUTO;
+}
+
+bool
+rw_fpdec_should_fallback_offline(rw_fpdec_backend_t backend, bool dev_open_ok,
+    int ioctl_errno, size_t slice_index)
+{
+	if (backend != RW_FPDEC_BACKEND_AUTO) {
+		return false;
+	}
+	if (!dev_open_ok) {
+		return true;
+	}
+	return slice_index == 0u &&
+	    (ioctl_errno == ENXIO || ioctl_errno == ENODEV || ioctl_errno == ENOTTY);
+}
+
 rw_fpdec_err_t
 rw_fpdec_decrypt_file_atomic_ex(const char *macho_path,
     const uint8_t *sinf_buf, size_t sinf_len,
@@ -3454,19 +3483,23 @@ rw_fpdec_decrypt_file_atomic_ex(const char *macho_path,
 	 * Wave 43: In-kernel apple_protect_pager registration (/dev/unixnu_fp).
 	 * Preserves 100% unmodified Apple App Store Mach-O, cryptid=1, CMS chain,
 	 * CodeDirectory, entitlements, and TeamIdentifier on disk (0 disk writes, 0 ldid).
+	 * XNU vm_apple_protect.c invokes page_decrypt() on 4 KiB sub-pages even on
+	 * 16 KiB host kernels (offset_in_page += 4096) and matches st_dev == va_fsid.
 	 */
 	if (backend != RW_FPDEC_BACKEND_OFFLINE) {
 		const char *dev_path = (kernel_dev_path != NULL && kernel_dev_path[0] != '\0')
 		    ? kernel_dev_path : RW_FPDEC_DEFAULT_KERNEL_DEV;
 		int kfd = open_retry(dev_path, O_RDWR | O_CLOEXEC, 0);
 		if (kfd < 0) {
-			if (backend == RW_FPDEC_BACKEND_KERNEL) {
+			if (!rw_fpdec_should_fallback_offline(backend, false, errno, 0u)) {
 				rw_fpdec_secure_zero(work16, sizeof(work16));
 				close(in_fd);
 				return RW_FPDEC_ERR_IO;
 			}
 		} else {
 			rw_fpdec_err_t kerr = RW_FPDEC_OK;
+			bool fallback_offline = false;
+			size_t enc_idx = 0u;
 			for (size_t i = 0u; i < macho.slice_count; i++) {
 				const rw_fpdec_slice_t *sl = &macho.slices[i];
 				if (sl->cryptid != 1u) continue;
@@ -3504,21 +3537,28 @@ rw_fpdec_decrypt_file_atomic_ex(const char *macho_path,
 				int saved_errno = errno;
 				rw_fpdec_secure_zero(req.work16, sizeof(req.work16));
 				if (ioc_rc != 0) {
+					if (rw_fpdec_should_fallback_offline(backend, true, saved_errno, enc_idx)) {
+						fallback_offline = true;
+						break;
+					}
 					if (saved_errno == ENOMEM) kerr = RW_FPDEC_ERR_OOM;
 					else if (saved_errno == E2BIG || saved_errno == ENOSPC) kerr = RW_FPDEC_ERR_BOUNDS;
 					else kerr = RW_FPDEC_ERR_IO;
 					break;
 				}
+				enc_idx++;
 			}
 			close(kfd);
-			rw_fpdec_secure_zero(work16, sizeof(work16));
-			close(in_fd);
-			if (kerr != RW_FPDEC_OK) {
-				return kerr;
+			if (!fallback_offline) {
+				rw_fpdec_secure_zero(work16, sizeof(work16));
+				close(in_fd);
+				if (kerr != RW_FPDEC_OK) {
+					return kerr;
+				}
+				if (pages_out != NULL) *pages_out = total_pages;
+				if (kernel_registered_out != NULL) *kernel_registered_out = true;
+				return RW_FPDEC_OK;
 			}
-			if (pages_out != NULL) *pages_out = total_pages;
-			if (kernel_registered_out != NULL) *kernel_registered_out = true;
-			return RW_FPDEC_OK;
 		}
 	}
 
@@ -4782,8 +4822,9 @@ fuxi_fpdec_decrypt_bundle(const char *bundle_path, const char *cred_dir,
 		return RW_FPDEC_ERR_KEY_MISMATCH;
 	}
 	bool first = true;
+	rw_fpdec_backend_t backend = rw_fpdec_resolve_backend(getenv("UNIXNU_FPDEC_BACKEND"));
 	rw_fpdec_err_t err = process_bundle(bundle_path, creds, n, ldid, false,
-	    RW_FPDEC_BACKEND_OFFLINE, &st, false, &first);
+	    backend, &st, false, &first);
 	rw_fpdec_secure_zero(creds, RW_FPDEC_MAX_CREDS_LOADED * sizeof(*creds));
 	free(creds);
 	if (stats_out != NULL) *stats_out = st;
@@ -4811,6 +4852,7 @@ fuxi_fpdec_scan_installed(const char *apps_root, const char *cred_dir,
 		return RW_FPDEC_ERR_KEY_MISMATCH;
 	}
 	bool first = true;
+	rw_fpdec_backend_t backend = rw_fpdec_resolve_backend(getenv("UNIXNU_FPDEC_BACKEND"));
 	DIR *rd = opendir_nofollow_cloexec(root);
 	if (rd != NULL) {
 		struct dirent *rde;
@@ -4822,7 +4864,7 @@ fuxi_fpdec_scan_installed(const char *apps_root, const char *cred_dir,
 			struct stat est;
 			if (lstat(entry, &est) != 0 || S_ISLNK(est.st_mode) || !S_ISDIR(est.st_mode)) continue;
 			if (ends_with(rde->d_name, ".app")) {
-				(void)process_bundle(entry, creds, n, ldid, false, RW_FPDEC_BACKEND_OFFLINE, &st, false, &first);
+				(void)process_bundle(entry, creds, n, ldid, false, backend, &st, false, &first);
 				continue;
 			}
 			DIR *ud = opendir_nofollow_cloexec(entry);
@@ -4833,7 +4875,7 @@ fuxi_fpdec_scan_installed(const char *apps_root, const char *cred_dir,
 				char app_path[PATH_MAX];
 				int an = snprintf(app_path, sizeof(app_path), "%s/%s", entry, ude->d_name);
 				if (an <= 0 || (size_t)an >= sizeof(app_path)) continue;
-				(void)process_bundle(app_path, creds, n, ldid, false, RW_FPDEC_BACKEND_OFFLINE, &st, false, &first);
+				(void)process_bundle(app_path, creds, n, ldid, false, backend, &st, false, &first);
 			}
 			closedir(ud);
 		}

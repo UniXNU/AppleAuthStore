@@ -215,6 +215,11 @@ rw_fpdec_err_t rw_fpdec_extract_ent_teamid(const uint8_t *buf, size_t len,
 rw_fpdec_err_t rw_fpdec_stamp_cd_teamid_file(const char *macho_path,
     const char *teamid);
 
+/* Backend selection & AUTO->OFFLINE fallback decision helpers (pure, thread-safe) */
+rw_fpdec_backend_t rw_fpdec_resolve_backend(const char *env_val);
+bool rw_fpdec_should_fallback_offline(rw_fpdec_backend_t backend, bool dev_open_ok,
+    int ioctl_errno, size_t slice_index);
+
 /* Streaming file decryption or in-kernel /dev/unixnu_fp pager registration */
 rw_fpdec_err_t rw_fpdec_decrypt_file_atomic_ex(const char *macho_path,
     const uint8_t *sinf_buf, size_t sinf_len,
