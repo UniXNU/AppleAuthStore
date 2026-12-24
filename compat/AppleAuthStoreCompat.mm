@@ -10091,7 +10091,7 @@ hook_ak_absinthe_sig_req_comp(id self, SEL _cmd, NSURLRequest *req, void (^compl
 }
 
 static void (*orig_ak_srl_sign_req)(id, SEL, NSMutableURLRequest *);
-static void (*orig_ak_srl_sign_req_comp)(id, SEL, NSMutableURLRequest *, void (^)(void));
+static void (*orig_ak_srl_sign_req_comp)(id, SEL, NSMutableURLRequest *, void (^)(BOOL, NSError *));
 static void (*orig_ak_srl_sign_common)(id, SEL, NSMutableURLRequest *);
 static void (*orig_rui_load_req)(id, SEL, NSMutableURLRequest *);
 static void (*orig_rui_load_req_main)(id, SEL, NSMutableURLRequest *);
@@ -10114,8 +10114,8 @@ unixnu_align_webview_request(NSMutableURLRequest *req)
 	NSString *mdm = ani[@"X-Apple-I-MD-M"];
 	NSString *lu = ani[@"X-Apple-I-MD-LU"];
 	NSString *rinfo = ani[@"X-Apple-I-MD-RINFO"];
-	NSString *ci = ani[@"_rw_gsa_client_info"];
-	NSString *dev = ani[@"_rw_gsa_device_id"];
+	NSString *ci = ani[@"X-Redwood-GSA-Client-Info"];
+	NSString *dev = ani[@"X-Redwood-GSA-Device-Id"];
 	if ([md isKindOfClass:[NSString class]] && md.length > 0u) [req setValue:md forHTTPHeaderField:@"X-Apple-I-MD"];
 	if ([mdm isKindOfClass:[NSString class]] && mdm.length > 0u) [req setValue:mdm forHTTPHeaderField:@"X-Apple-I-MD-M"];
 	if ([lu isKindOfClass:[NSString class]] && lu.length > 0u) [req setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
@@ -10137,17 +10137,19 @@ hook_ak_srl_sign_req(id self, SEL _cmd, NSMutableURLRequest *req)
 }
 
 static void
-hook_ak_srl_sign_req_comp(id self, SEL _cmd, NSMutableURLRequest *req, void (^completion)(void))
+hook_ak_srl_sign_req_comp(id self, SEL _cmd, NSMutableURLRequest *req, void (^completion)(BOOL, NSError *))
 {
-	if (orig_ak_srl_sign_req_comp != NULL) {
-		void (^cb)(void) = completion != nil ? [completion copy] : nil;
-		orig_ak_srl_sign_req_comp(self, _cmd, req, ^{
+	void (*orig_fn)(id, SEL, NSMutableURLRequest *, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_ak_srl_sign_req_comp, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		void (^cb)(BOOL, NSError *) = completion != nil ? [completion copy] : nil;
+		orig_fn(self, _cmd, req, ^(BOOL ok, NSError *err) {
 			unixnu_align_webview_request(req);
-			if (cb != nil) cb();
+			if (cb != nil) cb(ok, err);
 		});
 	} else {
 		unixnu_align_webview_request(req);
-		if (completion != nil) completion();
+		if (completion != nil) completion(YES, nil);
 	}
 }
 
