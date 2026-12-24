@@ -10,7 +10,7 @@ Apple ID, iCloud, APNs, Activation, Keychain, App Store, and FairPlay compatibil
 - `kernel-pager/` — Opt-in in-kernel `apple_protect_pager` FairPlay driver (`unixnu-fp-pager=1`, `/dev/unixnu_fp`, `kern.unixnu_fp_stats`) and `vm-apple-protect-decrypt-err.patch`.
 - `patches/xnu/` — `apple-auth-store-inject.patch` (`ios-auth-compat=1` / `ios-store-compat=1`, `csblob_get_identity` AMFI call 90 `0xbfULL`, colon-append `DYLD_INSERT_LIBRARIES`) and `csops-entitlements-teamid.patch`.
 - `scripts/` — Cross-build scripts (`build-compat.py`, `build-anisetted.py`, default `--pagesize 16384`), APNs P12 minter, NAC loopback relay, and FairPlay credential helpers.
-- `tests/` — Host ASan+UBSan unit tests (`test_anisetted_http.c`, `test_absinthe_nac.c`, `test_fairplay_pager.c`, `test_fpdec_crypto.c`, `test_compat_policy.c`).
+- `tests/` — Host ASan+UBSan unit tests (`test_anisetted_http.c`, `test_absinthe_nac.c`, `test_fairplay_pager.c`, `test_fpdec_crypto.c`, `test_compat_policy.c`, `test_fp_dead_xpc.m`).
 
 ## Build & Test
 
@@ -21,6 +21,7 @@ clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_abs
 clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_fairplay_pager.c -o /tmp/t3 && /tmp/t3
 clang -std=c11 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined -DUNIXNU_FPDEC_LIBRARY_ONLY tests/test_fpdec_crypto.c anisetted/fpdec.c -o /tmp/t4 && /tmp/t4
 clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_compat_policy.c -o /tmp/t5 && /tmp/t5
+clang -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined -framework Foundation tests/test_fp_dead_xpc.m -o /tmp/t6 && /tmp/t6
 
 # Cross-compile for iOS 27 (arm64e, 16 KiB codesign pagesize)
 python3 scripts/build-compat.py --output build/compat --pagesize 16384

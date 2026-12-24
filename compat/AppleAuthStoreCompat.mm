@@ -33,6 +33,7 @@
 
 #include "../anisetted/anisetted_http.h"
 #include "compat_policy.h"
+#include "fp_dead_xpc.h"
 
 #ifndef DYLD_INTERPOSE
 #define DYLD_INTERPOSE(_replacement, _replacee) \
@@ -5231,9 +5232,11 @@ hook_fp_devtype_nil_only(id self, SEL _cmd)
  * directly in libxpc.dylib, bypassing ObjC hooks. All 3 23G90 prologues are verified
  * PAC-clean (pacibsp + sub/stp/add, 0 PC-relative instructions in first 4 insns).
  * For xpc_connection_create_mach_service, we synthesize a genuine cancelled client
- * connection via anonymous listener -> xpc_endpoint_create ->
- * xpc_connection_create_from_endpoint (never returning a raw listener, which would
- * SIGABRT on send) with +1 raw ownership matching C/ARC callers and zero launchd IPC.
+ * connection via rw_fp_create_dead_xpc_client() on a dedicated private serial
+ * background queue (never attaching the caller's targetq, which would deadlock
+ * main-thread sync IPC in libdispatch with peer == <self>, and never returning a
+ * raw listener, which would SIGABRT on send) with +1 raw ownership matching C/ARC
+ * callers and zero launchd IPC.
  */
 typedef int (*rw_bs_lookup_fn_t)(uint32_t bp, const char *service_name, uint32_t *sp);
 typedef int (*rw_bs_lookup2_fn_t)(uint32_t bp, const char *service_name, uint32_t *sp,
@@ -5301,22 +5304,7 @@ hook_fp_xpc_create_mach(const char *name, dispatch_queue_t targetq, uint64_t fla
 	    t_in_fp_xpc_hook == 0 &&
 	    rw_store_should_short_circuit_bootstrap(!rw_fp_can_probe_native(), name)) {
 		t_in_fp_xpc_hook++;
-		xpc_connection_t client = NULL;
-		xpc_connection_t listener = xpc_connection_create(NULL, NULL);
-		if (listener != NULL) {
-			xpc_endpoint_t ep = xpc_endpoint_create(listener);
-			if (ep != NULL) {
-				client = xpc_connection_create_from_endpoint(ep);
-				if (client != NULL && targetq != NULL) {
-					xpc_connection_set_target_queue(client, targetq);
-				}
-			}
-			xpc_connection_set_event_handler(listener, ^(xpc_object_t ev) {
-				(void)ev;
-			});
-			xpc_connection_cancel(listener);
-			xpc_connection_resume(listener);
-		}
+		xpc_connection_t client = rw_fp_create_dead_xpc_client();
 		t_in_fp_xpc_hook--;
 		if (client != NULL) {
 			uint32_t prior = __atomic_fetch_add(&g_fp_c_ipc_blocked, 1u, __ATOMIC_RELAXED);
