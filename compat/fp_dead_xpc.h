@@ -87,4 +87,45 @@ rw_fp_create_dead_xpc_client(void)
 }
 #endif
 
+#ifdef __OBJC__
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+/*
+ * Tear down an anonymous NSXPCListener and its paired client NSXPCConnection
+ * on the dedicated private serial background queue without resuming conn
+ * (preserving the caller's resume/activate balance).
+ *
+ * Resuming the invalidated listener ensures its Mach receive right is torn
+ * down promptly on dead_q rather than remaining unresumed inside the caller
+ * process where a synchronous NSXPCConnection send on the main thread can
+ * deadlock against self.
+ */
+static inline void
+rw_fp_finalize_dead_nsxpc(id listener, id conn)
+{
+	dispatch_queue_t dead_q = rw_fp_dead_xpc_queue();
+	SEL s_set_q = sel_registerName("_setQueue:");
+	SEL s_inv = sel_registerName("invalidate");
+	SEL s_resume = sel_registerName("resume");
+	if (dead_q != NULL) {
+		if (listener != nil && [listener respondsToSelector:s_set_q]) {
+			((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(listener, s_set_q, dead_q);
+		}
+		if (conn != nil && [conn respondsToSelector:s_set_q]) {
+			((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(conn, s_set_q, dead_q);
+		}
+	}
+	if (listener != nil && [listener respondsToSelector:s_inv]) {
+		((void (*)(id, SEL))objc_msgSend)(listener, s_inv);
+	}
+	if (listener != nil && [listener respondsToSelector:s_resume]) {
+		((void (*)(id, SEL))objc_msgSend)(listener, s_resume);
+	}
+	if (conn != nil && [conn respondsToSelector:s_inv]) {
+		((void (*)(id, SEL))objc_msgSend)(conn, s_inv);
+	}
+}
+#endif /* __OBJC__ */
+
 #endif /* UNIXNU_APPLE_AUTH_STORE_FP_DEAD_XPC_H */

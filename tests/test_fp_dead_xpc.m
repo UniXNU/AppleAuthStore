@@ -19,6 +19,10 @@
 
 #include "../compat/fp_dead_xpc.h"
 
+@protocol RWTestDeadProto
+- (void)ping:(void (^)(NSString *))reply;
+@end
+
 static uint64_t
 now_ms(void)
 {
@@ -173,6 +177,48 @@ test_stress_loop(void)
 	printf("PASS stress_200: 200/200 CONNECTION_INVALID in %llums\n", (unsigned long long)dt);
 }
 
+static void
+test_nsxpc_dead_listener_sync_main_thread(void)
+{
+	uint64_t t0 = now_ms();
+
+	/* Full hook_fp_xpc_init_mach() teardown path (both listener and conn). */
+	NSXPCListener *l1 = [NSXPCListener anonymousListener];
+	NSXPCListenerEndpoint *ep1 = [l1 endpoint];
+	NSXPCConnection *c1 = [[NSXPCConnection alloc] initWithListenerEndpoint:ep1];
+	rw_fp_finalize_dead_nsxpc(l1, c1);
+	c1.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(RWTestDeadProto)];
+	[c1 resume];
+	__block NSInteger err1 = 0;
+	id p1 = [c1 synchronousRemoteObjectProxyWithErrorHandler:^(NSError *err) {
+		err1 = err.code;
+	}];
+	[p1 ping:^(NSString *s) { (void)s; }];
+	assert(err1 == 4099);
+
+	/*
+	 * Listener-only teardown path: previously deadlocked on main thread when
+	 * listener was invalidated without setting dead_q and resuming it.
+	 */
+	NSXPCListener *l2 = [NSXPCListener anonymousListener];
+	NSXPCListenerEndpoint *ep2 = [l2 endpoint];
+	NSXPCConnection *c2 = [[NSXPCConnection alloc] initWithListenerEndpoint:ep2];
+	rw_fp_finalize_dead_nsxpc(l2, nil);
+	c2.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(RWTestDeadProto)];
+	[c2 resume];
+	__block NSInteger err2 = 0;
+	id p2 = [c2 synchronousRemoteObjectProxyWithErrorHandler:^(NSError *err) {
+		err2 = err.code;
+	}];
+	[p2 ping:^(NSString *s) { (void)s; }];
+	assert(err2 == 4099);
+
+	uint64_t dt = now_ms() - t0;
+	assert(dt < 200u);
+	printf("PASS nsxpc_dead_listener_sync: err1=%ld err2=%ld in %llums\n",
+	    (long)err1, (long)err2, (unsigned long long)dt);
+}
+
 int
 main(void)
 {
@@ -185,6 +231,7 @@ main(void)
 	test_bg_thread_sync_while_main_blocked();
 	test_async_send_with_reply_and_event_handler();
 	test_stress_loop();
+	test_nsxpc_dead_listener_sync_main_thread();
 
 	alarm(0);
 	printf("test_fp_dead_xpc: ALL PASSED\n");
