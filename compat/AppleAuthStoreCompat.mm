@@ -12,10 +12,10 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/log.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -4165,6 +4165,41 @@ rw_is_main_thread(void)
 	return (pthread_main_np() != 0) || [NSThread isMainThread];
 }
 
+static void
+rw_set_sock_timeout_ms(int fd, int optname, int64_t ms)
+{
+	struct timeval tv;
+	long sec = 0;
+	int usec = 0;
+	rw_sock_timeval_from_ms(ms, &sec, &usec);
+	tv.tv_sec = sec;
+	tv.tv_usec = usec;
+	(void)setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
+}
+
+static void
+rw_configure_loopback_socket(int fd, int connect_ms, int io_ms)
+{
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+#ifdef TCP_CONNECTIONTIMEOUT
+	int conn_sec = rw_loopback_connect_timeout_sec(connect_ms);
+	(void)setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &conn_sec, sizeof(conn_sec));
+#endif
+	int snd_ms = (connect_ms > 0 && (io_ms <= 0 || connect_ms < io_ms)) ? connect_ms : io_ms;
+	rw_set_sock_timeout_ms(fd, SO_SNDTIMEO, snd_ms > 0 ? snd_ms : 250);
+	rw_set_sock_timeout_ms(fd, SO_RCVTIMEO, io_ms > 0 ? io_ms : 250);
+}
+
+/*
+ * Loopback TCP port probe using only BSD socket syscalls (zero poll/select).
+ * Strict iOS Seatbelt Autobox profiles (e.g. akd) deny SYS_poll (230); blocking
+ * connect() on 127.0.0.1 completes or returns ECONNREFUSED synchronously in <0.1 ms
+ * and is bounded by TCP_CONNECTIONTIMEOUT + SO_SNDTIMEO.
+ */
 static bool
 rw_loopback_port_probe(uint16_t port, int timeout_ms, int *err_out)
 {
@@ -4176,49 +4211,20 @@ rw_loopback_port_probe(uint16_t port, int timeout_ms, int *err_out)
 		if (err_out != NULL) *err_out = errno;
 		return false;
 	}
-	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-#ifdef SO_NOSIGPIPE
-	int one = 1;
-	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-	int fl = fcntl(fd, F_GETFL, 0);
-	if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
-		if (err_out != NULL) *err_out = errno;
-		close(fd);
-		return false;
-	}
+	int eff_ms = timeout_ms > 0 ? timeout_ms : 50;
+	rw_configure_loopback_socket(fd, eff_ms, eff_ms);
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
+	sa.sin_len = sizeof(sa);
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(port);
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
-	if (rc == 0) {
-		close(fd);
-		return true;
-	}
-	if (errno != EINPROGRESS) {
-		if (err_out != NULL) *err_out = errno;
-		close(fd);
-		return false;
-	}
-	struct pollfd pfd;
-	pfd.fd = fd;
-	pfd.events = POLLOUT;
-	pfd.revents = 0;
-	int pr;
+	int rc;
 	do {
-		pr = poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : 50);
-	} while (pr < 0 && errno == EINTR);
-	if (pr <= 0) {
-		if (err_out != NULL) *err_out = (pr == 0) ? ETIMEDOUT : errno;
-		close(fd);
-		return false;
-	}
-	int so_err = 0;
-	socklen_t slen = sizeof(so_err);
-	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
-		if (err_out != NULL) *err_out = (so_err != 0) ? so_err : errno;
+		rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+	} while (rc < 0 && errno == EINTR);
+	if (rc != 0) {
+		if (err_out != NULL) *err_out = errno;
 		close(fd);
 		return false;
 	}
@@ -4249,10 +4255,15 @@ rw_sapd_probe_ready(void)
 	return false;
 }
 
+static uint32_t g_loopback_err_log_cnt = 0u;
+
 /*
- * Direct non-blocking POSIX TCP HTTP/1.1 client for loopback (127.0.0.1) endpoints.
+ * Direct POSIX TCP HTTP/1.1 client for loopback (127.0.0.1) endpoints.
  * Completely bypasses NSURLSession / nsurlsessiond XPC and dispatch_semaphore_wait
  * (eliminating trap=-36 / 0x8BADF00D main-thread stalls and yielding <0.1 ms ECONNREFUSED).
+ * Uses blocking socket + TCP_CONNECTIONTIMEOUT + SO_SNDTIMEO/SO_RCVTIMEO with zero poll()
+ * or select() syscalls so strict iOS Autobox profiles (such as akd denying SYS_poll=230)
+ * succeed cleanly while preserving exact millisecond deadlines.
  */
 static NSData *
 rw_loopback_http_request(uint16_t port, const char *path, NSString *method,
@@ -4267,59 +4278,35 @@ rw_loopback_http_request(uint16_t port, const char *path, NSString *method,
 	int64_t deadline_ms = rw_monotonic_ms() + (int64_t)total_ms;
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
-		if (connect_err_out != NULL) *connect_err_out = errno;
+		int e = errno;
+		if (connect_err_out != NULL) *connect_err_out = e;
+		if (__atomic_fetch_add(&g_loopback_err_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+			rw_log("unixnu_auth[%s]: loopback socket(127.0.0.1:%u) failed errno=%d\n",
+			    g_proc, (unsigned)port, e);
+		}
 		return nil;
 	}
-	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-#ifdef SO_NOSIGPIPE
-	int one = 1;
-	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-	int fl = fcntl(fd, F_GETFL, 0);
-	if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
-		if (connect_err_out != NULL) *connect_err_out = errno;
-		close(fd);
-		return nil;
-	}
+	rw_configure_loopback_socket(fd, connect_ms > 0 ? connect_ms : 100, total_ms);
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
+	sa.sin_len = sizeof(sa);
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(port);
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+	int rc;
+	do {
+		rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+	} while (rc < 0 && errno == EINTR && rw_monotonic_ms() < deadline_ms);
 	if (rc != 0) {
-		if (errno != EINPROGRESS) {
-			if (connect_err_out != NULL) *connect_err_out = errno;
-			close(fd);
-			return nil;
+		int e = errno;
+		if (connect_err_out != NULL) *connect_err_out = e;
+		if (e != ECONNREFUSED &&
+		    __atomic_fetch_add(&g_loopback_err_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+			rw_log("unixnu_auth[%s]: loopback connect(127.0.0.1:%u%s) failed errno=%d\n",
+			    g_proc, (unsigned)port, path, e);
 		}
-		int64_t conn_deadline = rw_monotonic_ms() + (int64_t)(connect_ms > 0 ? connect_ms : 100);
-		if (conn_deadline > deadline_ms) conn_deadline = deadline_ms;
-		for (;;) {
-			int64_t rem = conn_deadline - rw_monotonic_ms();
-			if (rem <= 0LL) {
-				if (connect_err_out != NULL) *connect_err_out = ETIMEDOUT;
-				close(fd);
-				return nil;
-			}
-			struct pollfd pfd = { fd, POLLOUT, 0 };
-			int pr = poll(&pfd, 1, (int)(rem > 250LL ? 250LL : rem));
-			if (pr < 0 && errno == EINTR) continue;
-			if (pr == 0) continue;
-			if (pr < 0) {
-				if (connect_err_out != NULL) *connect_err_out = errno;
-				close(fd);
-				return nil;
-			}
-			break;
-		}
-		int so_err = 0;
-		socklen_t slen = sizeof(so_err);
-		if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
-			if (connect_err_out != NULL) *connect_err_out = (so_err != 0) ? so_err : errno;
-			close(fd);
-			return nil;
-		}
+		close(fd);
+		return nil;
 	}
 
 	NSString *mstr = (method != nil && method.length > 0) ? method : @"GET";
@@ -4352,23 +4339,15 @@ rw_loopback_http_request(uint16_t port, const char *path, NSString *method,
 	auto send_buf = [&](const uint8_t *buf, size_t len) -> bool {
 		size_t sent = 0u;
 		while (sent < len) {
+			int64_t rem = deadline_ms - rw_monotonic_ms();
+			if (rem <= 0LL) return false;
+			rw_set_sock_timeout_ms(fd, SO_SNDTIMEO, rem);
 			ssize_t nw = send(fd, buf + sent, len - sent, 0);
 			if (nw > 0) {
 				sent += (size_t)nw;
 				continue;
 			}
 			if (nw < 0 && errno == EINTR) continue;
-			if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-				int64_t rem = deadline_ms - rw_monotonic_ms();
-				if (rem <= 0LL) return false;
-				struct pollfd pfd = { fd, POLLOUT, 0 };
-				int pr = poll(&pfd, 1, (int)(rem > 250LL ? 250LL : rem));
-				if (pr < 0) {
-					if (errno == EINTR) continue;
-					return false;
-				}
-				continue;
-			}
 			return false;
 		}
 		return true;
@@ -4394,17 +4373,14 @@ rw_loopback_http_request(uint16_t port, const char *path, NSString *method,
 			close(fd);
 			return nil;
 		}
-		struct pollfd pfd = { fd, POLLIN, 0 };
-		int pr = poll(&pfd, 1, (int)(rem > 250LL ? 250LL : rem));
-		if (pr < 0 && errno == EINTR) continue;
-		if (pr == 0) continue;
-		if (pr < 0) {
+		rw_set_sock_timeout_ms(fd, SO_RCVTIMEO, rem);
+		ssize_t nr = recv(fd, chunk, sizeof(chunk), 0);
+		if (nr < 0 && errno == EINTR) continue;
+		if (nr < 0) {
 			close(fd);
 			return nil;
 		}
-		ssize_t nr = recv(fd, chunk, sizeof(chunk), 0);
-		if (nr < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-		if (nr <= 0) break;
+		if (nr == 0) break;
 		if (raw.length + (size_t)nr > raw_cap) {
 			close(fd);
 			return nil;
@@ -7788,6 +7764,8 @@ hook_nat_legacy(id self, SEL _cmd, id dsid, void (^completion)(id, NSError *))
 	}
 }
 
+static uint32_t g_att_relay_log_cnt = 0u;
+
 static void (*orig_nat_att_req)(id, SEL, id, void (^)(id, NSError *));
 static void
 hook_nat_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
@@ -7797,6 +7775,9 @@ hook_nat_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			id baa = rw_build_ak_baa_attestation_data(rw_fetch_anisette_headers());
 			if (baa != nil) {
+				if (__atomic_fetch_add(&g_att_relay_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+					rw_log("unixnu_auth[%s]: AKNativeAnisetteService attestation relay OK\n", g_proc);
+				}
 				cb(baa, nil);
 				return;
 			}
@@ -8028,6 +8009,9 @@ hook_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			id baa = rw_build_ak_baa_attestation_data(rw_fetch_anisette_headers());
 			if (baa != nil) {
+				if (__atomic_fetch_add(&g_att_relay_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+					rw_log("unixnu_auth[%s]: AKAnisetteProvisioningService attestation relay OK\n", g_proc);
+				}
 				cb(baa, nil);
 				return;
 			}
@@ -8041,6 +8025,35 @@ hook_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *
 	}
 	if (orig_svc_att_req != NULL) {
 		orig_svc_att_req(self, _cmd, reqData, completion);
+	}
+}
+
+/* iOS 27 internal in-process SRP helper entry point (_attestationDataForRequestData:completion:) */
+static void (*orig_svc_iatt_req)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_svc_iatt_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id baa = rw_build_ak_baa_attestation_data(rw_fetch_anisette_headers());
+			if (baa != nil) {
+				if (__atomic_fetch_add(&g_att_relay_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+					rw_log("unixnu_auth[%s]: AKAnisetteProvisioningService _attestation relay OK\n", g_proc);
+				}
+				cb(baa, nil);
+				return;
+			}
+			if (orig_svc_iatt_req != NULL) {
+				orig_svc_iatt_req(self, _cmd, reqData, cb);
+			} else {
+				cb(nil, nil);
+			}
+		});
+		return;
+	}
+	if (orig_svc_iatt_req != NULL) {
+		orig_svc_iatt_req(self, _cmd, reqData, completion);
 	}
 }
 
@@ -9912,13 +9925,7 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 	if (fd < 0) {
 		return nil;
 	}
-	int one = 1;
-	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	int flags = fcntl(fd, F_GETFL, 0);
-	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-		close(fd);
-		return nil;
-	}
+	rw_configure_loopback_socket(fd, 2000, 8000);
 
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
@@ -9927,35 +9934,16 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 	addr.sin_port = htons(conf->port);
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	int rc;
+	do {
+		rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	} while (rc < 0 && errno == EINTR);
 	if (rc != 0) {
-		if (errno != EINPROGRESS) {
-			close(fd);
-			return nil;
-		}
-		struct pollfd pfd;
-		pfd.fd = fd;
-		pfd.events = POLLOUT;
-		pfd.revents = 0;
-		int pr;
-		do {
-			pr = poll(&pfd, 1, 2000);
-		} while (pr < 0 && errno == EINTR);
-		int so_err = 0;
-		socklen_t so_len = sizeof(so_err);
-		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-			close(fd);
-			return nil;
-		}
-	}
-	if (fcntl(fd, F_SETFL, flags) != 0) {
 		close(fd);
 		return nil;
 	}
-	struct timeval snd_tv = { 4, 0 };
-	struct timeval rcv_tv = { 8, 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+	rw_set_sock_timeout_ms(fd, SO_SNDTIMEO, 4000);
+	rw_set_sock_timeout_ms(fd, SO_RCVTIMEO, 8000);
 
 	uint64_t req_id = __atomic_add_fetch(&g_nac_req_seq, 1ULL, __ATOMIC_RELAXED);
 	NSString *nonceStr = [NSString stringWithUTF8String:conf->nonce];
@@ -11181,6 +11169,8 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_svc_legacy_ctx, (IMP *)&orig_svc_legacy_ctx) ? 1 : 0;
 		cnt += rw_hook_method("AKAnisetteProvisioningService", "attestationDataForRequestData:completion:",
 		    false, (IMP)hook_svc_att_req, (IMP *)&orig_svc_att_req) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "_attestationDataForRequestData:completion:",
+		    false, (IMP)hook_svc_iatt_req, (IMP *)&orig_svc_iatt_req) ? 1 : 0;
 		cnt += rw_hook_method("AKAnisetteProvisioningService", "attestationDataForDevice:withRequest:completion:",
 		    false, (IMP)hook_svc_att_dev, (IMP *)&orig_svc_att_dev) ? 1 : 0;
 		rw_record_boot_hooks(RW_GRP_AK_SVC, cnt);
@@ -15284,39 +15274,25 @@ unixnu_mi_try_http_decrypt(const char *bundle_path)
 {
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return false;
-	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-	int fl = fcntl(fd, F_GETFL, 0);
-	if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	rw_configure_loopback_socket(fd, 1500, 45000);
 
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
+	sa.sin_len = sizeof(sa);
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(6969);
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-	int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
-	if (rc < 0 && errno != EINPROGRESS) {
+	int rc;
+	do {
+		rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+	} while (rc < 0 && errno == EINTR);
+	if (rc != 0) {
 		close(fd);
 		return false;
 	}
-	if (rc < 0) {
-		struct pollfd pfd;
-		pfd.fd = fd;
-		pfd.events = POLLOUT;
-		pfd.revents = 0;
-		int pr = poll(&pfd, 1, 1500);
-		int soerr = 0;
-		socklen_t slen = sizeof(soerr);
-		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
-			close(fd);
-			return false;
-		}
-	}
-	if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-	struct timeval stv = { 5, 0 };
-	struct timeval rtv = { 45, 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+	rw_set_sock_timeout_ms(fd, SO_SNDTIMEO, 5000);
+	rw_set_sock_timeout_ms(fd, SO_RCVTIMEO, 45000);
 
 	size_t blen = strlen(bundle_path);
 	char req[1408];
