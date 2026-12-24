@@ -5186,7 +5186,6 @@ hook_fp_xpc_init_mach(__attribute__((ns_consumed)) id self, SEL _cmd, id service
 		SEL s_anon = sel_registerName("anonymousListener");
 		SEL s_ep = sel_registerName("endpoint");
 		SEL s_init_ep = sel_registerName("initWithListenerEndpoint:");
-		SEL s_inv = sel_registerName("invalidate");
 		if (listenerCls != Nil &&
 		    [(id)listenerCls respondsToSelector:s_anon] &&
 		    [self respondsToSelector:s_init_ep]) {
@@ -5196,12 +5195,7 @@ hook_fp_xpc_init_mach(__attribute__((ns_consumed)) id self, SEL _cmd, id service
 			    : nil;
 			if (ep != nil) {
 				id conn = ((rw_xpc_init_ep_fn_t)objc_msgSend)(self, s_init_ep, ep);
-				if ([listener respondsToSelector:s_inv]) {
-					((void (*)(id, SEL))objc_msgSend)(listener, s_inv);
-				}
-				if (conn != nil && [conn respondsToSelector:s_inv]) {
-					((void (*)(id, SEL))objc_msgSend)(conn, s_inv);
-				}
+				rw_fp_finalize_dead_nsxpc(listener, conn);
 				uint32_t prior = __atomic_fetch_add(&g_fp_xpc_blocked, 1u, __ATOMIC_RELAXED);
 				if (prior == 0u && g_store_verbose) {
 					rw_log("unixnu_auth[%s]: short-circuited %s XPC lookup (fairplayd absent)\n",
@@ -5209,8 +5203,8 @@ hook_fp_xpc_init_mach(__attribute__((ns_consumed)) id self, SEL _cmd, id service
 				}
 				return conn;
 			}
-			if (listener != nil && [listener respondsToSelector:s_inv]) {
-				((void (*)(id, SEL))objc_msgSend)(listener, s_inv);
+			if (listener != nil) {
+				rw_fp_finalize_dead_nsxpc(listener, nil);
 			}
 		}
 	}
