@@ -3915,6 +3915,18 @@ rw_fp_daemon_files_present(void)
 		return cached > 0;
 	}
 	/*
+	 * Fast-path without touching launchd's Seatbelt-protected disabled.plist:
+	 * when the kernel's software FairPlay pager is active (UNIXNU_FP_INTERPOSE=1
+	 * or /dev/unixnu_fp present), stock Apple FairPlay SEP hardware does not exist
+	 * and processes should use the userspace FP IPC guard instead of triggering
+	 * Seatbelt file-read-data/mach-lookup denials on disabled.plist or fairplayd.
+	 */
+	const char *fp_env = getenv("UNIXNU_FP_INTERPOSE");
+	if ((fp_env != NULL && fp_env[0] == '1') || access("/dev/unixnu_fp", F_OK) == 0) {
+		__atomic_store_n(&g_fp_disk_cache, -1, __ATOMIC_RELEASE);
+		return false;
+	}
+	/*
 	 * Check ONLY LaunchDaemon plists (stock read-only APFS still retains
 	 * /usr/sbin/fairplayd* binaries), AND cross-check launchd's disabled.plist:
 	 * on read-only APFS, BootWatchdogPolicy disables fairplayd.{H2,A2} via
@@ -4828,6 +4840,9 @@ static void
 install_fp_ipc_hooks(void)
 {
 	static bool fp_ipc_done = false;
+	if (!rw_store_proc_wants_fp_guard_w22(g_is_store_proc, g_is_passd, g_is_fp_guard_only)) {
+		return;
+	}
 	if (!rw_store_should_install_fp_ipc_hooks(g_is_store_proc, g_is_passd, g_is_fp_guard_only,
 	        rw_fp_daemon_files_present(), g_fp_force_probe)) {
 		return;
