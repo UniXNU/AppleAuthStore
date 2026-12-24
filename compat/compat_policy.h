@@ -433,6 +433,7 @@ rw_proc_is_fp_guard_only(const char *proc)
 		"atc",
 		"videosubscriptionsd",
 		"askpermissiond",
+		"Spotlight",
 	};
 	if (proc == NULL || proc[0] == '\0') {
 		return false;

@@ -285,6 +285,7 @@ test_role_classifiers(void)
 		"atc",
 		"videosubscriptionsd",
 		"askpermissiond",
+		"Spotlight",
 	};
 	for (size_t i = 0u; i < sizeof(k_fp_guard) / sizeof(k_fp_guard[0]); i++) {
 		assert(rw_proc_is_fp_guard_only(k_fp_guard[i]));
