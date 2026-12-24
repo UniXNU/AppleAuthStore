@@ -3907,6 +3907,65 @@ rw_cb_ok(pthread_mutex_t *mu, rw_backoff_state_t *cb)
 static uint32_t g_fp_backoff_log_cnt = 0u;
 static volatile int g_fp_disk_cache = 0; /* 0=unprobed, 1=present, -1=absent */
 
+typedef CFMutableDictionaryRef (*rw_io_matching_fn_t)(const char *name);
+typedef uint32_t (*rw_io_get_svc_fn_t)(uint32_t main_port, CFDictionaryRef matching);
+typedef int (*rw_io_release_fn_t)(uint32_t obj);
+
+static int
+rw_iokit_service_exists(
+    rw_io_matching_fn_t fn_matching,
+    rw_io_get_svc_fn_t fn_get_svc,
+    rw_io_release_fn_t fn_release,
+    const char *class_name)
+{
+	CFMutableDictionaryRef dict = fn_matching(class_name);
+	if (dict == NULL) {
+		return -1;
+	}
+	uint32_t svc = fn_get_svc(0u, dict); /* consumes dict reference */
+	if (svc != 0u) {
+		(void)fn_release(svc);
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * Probe IORegistry for Apple's hardware SEP + FairPlay kernel drivers without
+ * linking private IOKit.framework at build time or invoking Seatbelt-restricted
+ * iokit-open / iokit-get-properties / file-read hooks.
+ */
+static rw_fp_hw_probe_t
+rw_fp_probe_apple_hw_iokit(void)
+{
+	void *iok = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+	void *sym_handle = (iok != NULL) ? iok : RTLD_DEFAULT;
+	rw_io_matching_fn_t fn_matching =
+	    (rw_io_matching_fn_t)dlsym(sym_handle, "IOServiceMatching");
+	rw_io_get_svc_fn_t fn_get_svc =
+	    (rw_io_get_svc_fn_t)dlsym(sym_handle, "IOServiceGetMatchingService");
+	rw_io_release_fn_t fn_release =
+	    (rw_io_release_fn_t)dlsym(sym_handle, "IOObjectRelease");
+	if (fn_matching == NULL || fn_get_svc == NULL || fn_release == NULL) {
+		return RW_FP_HW_PROBE_INDETERMINATE;
+	}
+	int has_res = rw_iokit_service_exists(fn_matching, fn_get_svc, fn_release, "IOResources");
+	if (has_res <= 0) {
+		return rw_fp_classify_hw_iokit(has_res, 0, 0);
+	}
+	int has_sep = rw_iokit_service_exists(fn_matching, fn_get_svc, fn_release, "AppleSEPManager");
+	if (has_sep <= 0) {
+		return rw_fp_classify_hw_iokit(has_res, has_sep, 0);
+	}
+	int has_fp = rw_iokit_service_exists(fn_matching, fn_get_svc, fn_release,
+	    "com_apple_driver_FairPlayIOKit");
+	if (has_fp == 0) {
+		has_fp = rw_iokit_service_exists(fn_matching, fn_get_svc, fn_release,
+		    "FairPlayIOKit");
+	}
+	return rw_fp_classify_hw_iokit(has_res, has_sep, has_fp);
+}
+
 static bool
 rw_fp_daemon_files_present(void)
 {
@@ -3915,14 +3974,33 @@ rw_fp_daemon_files_present(void)
 		return cached > 0;
 	}
 	/*
-	 * Fast-path without touching launchd's Seatbelt-protected disabled.plist:
-	 * when the kernel's software FairPlay pager is active (UNIXNU_FP_INTERPOSE=1
-	 * or /dev/unixnu_fp present), stock Apple FairPlay SEP hardware does not exist
-	 * and processes should use the userspace FP IPC guard instead of triggering
-	 * Seatbelt file-read-data/mach-lookup denials on disabled.plist or fairplayd.
+	 * Fast-path 1 (zero syscalls): explicit UniXNU software FairPlay interpose env.
 	 */
 	const char *fp_env = getenv("UNIXNU_FP_INTERPOSE");
-	if ((fp_env != NULL && fp_env[0] == '1') || access("/dev/unixnu_fp", F_OK) == 0) {
+	if (!rw_fp_native_daemon_available(fp_env, RW_FP_HW_PROBE_PRESENT, false, true)) {
+		__atomic_store_n(&g_fp_disk_cache, -1, __ATOMIC_RELEASE);
+		return false;
+	}
+	/*
+	 * Fast-path 2 (Seatbelt-safe IOKit matching, zero filesystem/disabled.plist
+	 * access): native fairplayd.{H2,A2} requires both AppleSEPManager and
+	 * com_apple_driver_FairPlayIOKit (or FairPlayIOKit). On non-SEP UniXNU boards
+	 * these hardware drivers do not exist, so FairPlay IPC guards stay active even
+	 * when booted with unixnu-fp-pager=0 or when com.apple.fairplayd.H2 is disabled
+	 * by kernel launch policy instead of disabled.plist. Real Apple SEP hardware
+	 * registers both drivers at early kernel boot and falls through cleanly.
+	 */
+	rw_fp_hw_probe_t hw_probe = rw_fp_probe_apple_hw_iokit();
+	if (!rw_fp_native_daemon_available(fp_env, hw_probe, false, true)) {
+		__atomic_store_n(&g_fp_disk_cache, -1, __ATOMIC_RELEASE);
+		return false;
+	}
+	/*
+	 * Fast-path 3: software FairPlay kernel pager device present (covers fallback
+	 * environments where IOKit matching was indeterminate).
+	 */
+	bool has_fp_dev = (access("/dev/unixnu_fp", F_OK) == 0);
+	if (!rw_fp_native_daemon_available(fp_env, hw_probe, has_fp_dev, true)) {
 		__atomic_store_n(&g_fp_disk_cache, -1, __ATOMIC_RELEASE);
 		return false;
 	}
@@ -3993,6 +4071,7 @@ rw_fp_daemon_files_present(void)
 		    exists, k_labels, sizeof(k_paths) / sizeof(k_paths[0]), dis_buf, dis_len);
 		free(heap_buf);
 	}
+	found = rw_fp_native_daemon_available(fp_env, hw_probe, has_fp_dev, found);
 	__atomic_store_n(&g_fp_disk_cache, found ? 1 : -1, __ATOMIC_RELEASE);
 	return found;
 }

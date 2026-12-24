@@ -269,6 +269,53 @@ test_fp_daemon_effective_presence(void)
 }
 
 static void
+test_fp_hw_probe_and_availability(void)
+{
+	/* IOKit hardware SEP + FairPlayIOKit tri-state classification */
+	/* 1. Real Apple SEP hardware: IOResources + AppleSEPManager + FairPlayIOKit present */
+	assert(rw_fp_classify_hw_iokit(1, 1, 1) == RW_FP_HW_PROBE_PRESENT);
+
+	/* 2. UniXNU non-SEP board: IOResources present, AppleSEPManager absent */
+	assert(rw_fp_classify_hw_iokit(1, 0, 0) == RW_FP_HW_PROBE_ABSENT);
+	assert(rw_fp_classify_hw_iokit(1, 0, 1) == RW_FP_HW_PROBE_ABSENT);
+
+	/* 3. Board with stub AppleSEPManager but no FairPlayIOKit kext -> still non-SEP */
+	assert(rw_fp_classify_hw_iokit(1, 1, 0) == RW_FP_HW_PROBE_ABSENT);
+
+	/* 4. Unreachable IOKit (IOResources == 0) or lookup errors (-1) -> indeterminate */
+	assert(rw_fp_classify_hw_iokit(0, 0, 0) == RW_FP_HW_PROBE_INDETERMINATE);
+	assert(rw_fp_classify_hw_iokit(-1, 0, 0) == RW_FP_HW_PROBE_INDETERMINATE);
+	assert(rw_fp_classify_hw_iokit(1, -1, 0) == RW_FP_HW_PROBE_INDETERMINATE);
+	assert(rw_fp_classify_hw_iokit(1, 1, -1) == RW_FP_HW_PROBE_INDETERMINATE);
+
+	/* Top-level native FairPlay availability truth table */
+	/* A. Non-SEP board with unixnu-fp-pager=0 (env unset/"0"), no /dev/unixnu_fp,
+	 *    and fairplayd.H2 NOT listed in disabled.plist (disabled via kernel launch policy):
+	 *    must return false so install_fp_ipc_hooks() stays active! */
+	assert(!rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_ABSENT, false, true));
+	assert(!rw_fp_native_daemon_available("0", RW_FP_HW_PROBE_ABSENT, false, true));
+	assert(!rw_fp_native_daemon_available("", RW_FP_HW_PROBE_ABSENT, false, true));
+
+	/* B. Explicit UNIXNU_FP_INTERPOSE=1 short-circuits regardless of hardware/plist */
+	assert(!rw_fp_native_daemon_available("1", RW_FP_HW_PROBE_PRESENT, false, true));
+	assert(!rw_fp_native_daemon_available("1", RW_FP_HW_PROBE_INDETERMINATE, false, true));
+
+	/* C. /dev/unixnu_fp present short-circuits even when IOKit is indeterminate or present */
+	assert(!rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_INDETERMINATE, true, true));
+	assert(!rw_fp_native_daemon_available("0", RW_FP_HW_PROBE_PRESENT, true, true));
+
+	/* D. Genuine Apple SEP hardware: no UNIXNU_FP_INTERPOSE, no /dev/unixnu_fp,
+	 *    AppleSEPManager + FairPlayIOKit present -> defers to plist/disabled.plist */
+	assert(rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_PRESENT, false, true));
+	assert(rw_fp_native_daemon_available("0", RW_FP_HW_PROBE_PRESENT, false, true));
+	assert(!rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_PRESENT, false, false));
+
+	/* E. Indeterminate IOKit without env or /dev/unixnu_fp -> conservative plist fallback */
+	assert(rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_INDETERMINATE, false, true));
+	assert(!rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_INDETERMINATE, false, false));
+}
+
+static void
 test_role_classifiers(void)
 {
 	/* FairPlay guard-only roster (5 original + 7 Apple Music / Media / Store daemons) */
@@ -343,6 +390,7 @@ main(void)
 	test_disabled_plist_xml();
 	test_disabled_plist_bplist();
 	test_fp_daemon_effective_presence();
+	test_fp_hw_probe_and_availability();
 	test_role_classifiers();
 	puts("PASS: test_compat_policy");
 	return 0;
