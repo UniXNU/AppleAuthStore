@@ -26,6 +26,8 @@
 		<string>/usr/libexec/unixnu-sapd</string>
 		<string>--lib-dir</string>
 		<string>/private/var/db/unixnu-auth/fp-engines</string>
+		<string>--fallback-lib-dir</string>
+		<string>/usr/libexec/unixnu-fp-engines</string>
 		<string>--state-dir</string>
 		<string>/private/var/db/unixnu-auth/adi</string>
 		<string>--port</string>
