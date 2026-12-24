@@ -5,7 +5,7 @@
  *
  * Covers:
  *   1. Launchd disabled.plist parser (both XML plist and Apple bplist00) +
- *      effective FairPlay daemon presence evaluation on read-only APFS.
+ *      effective FairPlay daemon presence & non-SEP hardware availability evaluation.
  *   2. Process role classifiers (fp_guard_only, icloud_kc_only, store_proc,
  *      needs_kc_compat).
  */
@@ -411,6 +411,71 @@ rw_fp_daemons_effective_present(
 		return true;
 	}
 	return false;
+}
+
+/*
+ * Tri-state IOKit hardware SEP + FairPlayIOKit probe result:
+ *   RW_FP_HW_PROBE_INDETERMINATE (-1): IOKit unavailable/unreachable; fall back to disk/plist checks.
+ *   RW_FP_HW_PROBE_ABSENT         (0): IOKit reachable and AppleSEPManager or FairPlayIOKit is absent.
+ *   RW_FP_HW_PROBE_PRESENT        (1): Both AppleSEPManager and FairPlayIOKit are registered.
+ */
+typedef enum {
+	RW_FP_HW_PROBE_INDETERMINATE = -1,
+	RW_FP_HW_PROBE_ABSENT = 0,
+	RW_FP_HW_PROBE_PRESENT = 1,
+} rw_fp_hw_probe_t;
+
+/*
+ * Classify hardware SEP + FairPlayIOKit availability from tri-state IOKit service
+ * lookup results (1=present, 0=absent, -1=lookup/alloc error). Requires IOResources
+ * reachability before treating a 0 match as genuine hardware absence so an
+ * unreachable IOKit registry cannot misclassify real Apple SEP hardware.
+ */
+static inline RW_COMPAT_UNUSED rw_fp_hw_probe_t
+rw_fp_classify_hw_iokit(int has_io_resources, int has_sep_manager, int has_fairplay_iokit)
+{
+	if (has_io_resources <= 0) {
+		return RW_FP_HW_PROBE_INDETERMINATE;
+	}
+	if (has_sep_manager < 0) {
+		return RW_FP_HW_PROBE_INDETERMINATE;
+	}
+	if (has_sep_manager == 0) {
+		return RW_FP_HW_PROBE_ABSENT;
+	}
+	if (has_fairplay_iokit < 0) {
+		return RW_FP_HW_PROBE_INDETERMINATE;
+	}
+	return has_fairplay_iokit > 0 ? RW_FP_HW_PROBE_PRESENT : RW_FP_HW_PROBE_ABSENT;
+}
+
+/*
+ * Evaluate whether native Apple fairplayd is effectively available:
+ *   1. UNIXNU_FP_INTERPOSE=1 -> false (explicit software FairPlay interpose active).
+ *   2. hw_probe == RW_FP_HW_PROBE_ABSENT -> false (non-SEP / non-FairPlayIOKit board;
+ *      keeps FairPlay IPC guards active even when booted with unixnu-fp-pager=0 or
+ *      when fairplayd.H2 is disabled via kernel launch policy instead of disabled.plist).
+ *   3. has_unixnu_fp_dev == true -> false (software FairPlay kernel pager device present).
+ *   4. Otherwise (genuine Apple SEP + FairPlayIOKit hardware, or indeterminate IOKit
+ *      probe without /dev/unixnu_fp), defer to LaunchDaemon plist + disabled.plist check.
+ */
+static inline RW_COMPAT_UNUSED bool
+rw_fp_native_daemon_available(
+    const char *fp_interpose_env,
+    rw_fp_hw_probe_t hw_probe,
+    bool has_unixnu_fp_dev,
+    bool plist_effective_present)
+{
+	if (fp_interpose_env != NULL && fp_interpose_env[0] == '1') {
+		return false;
+	}
+	if (hw_probe == RW_FP_HW_PROBE_ABSENT) {
+		return false;
+	}
+	if (has_unixnu_fp_dev) {
+		return false;
+	}
+	return plist_effective_present;
 }
 
 /* ============================================================================
