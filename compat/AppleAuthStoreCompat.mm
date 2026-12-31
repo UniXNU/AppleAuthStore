@@ -7643,6 +7643,26 @@ hook_svc_prov(id self, SEL _cmd, id ctx, void (^completion)(BOOL, NSError *))
 	}
 }
 
+/*
+ * The server asked for a resync (syncWithSIMData:) of an identity that lives in anisetted. akd signs in again at once after a
+ * resync that succeeded and fails after one that did not, so success is reported once per 10 minutes: the retry with fresh headers
+ * covers a one-time password that had expired, and a server that keeps asking ends the attempt instead of an endless loop.
+ */
+static bool
+rw_anisette_resync(void)
+{
+	static int64_t last_sync_ms;
+	int64_t now_ms = rw_monotonic_ms();
+	int64_t last_ms = __atomic_load_n(&last_sync_ms, __ATOMIC_ACQUIRE);
+	if (last_ms != 0LL && now_ms - last_ms < 600000LL) {
+		return false;
+	}
+	if (!__atomic_compare_exchange_n(&last_sync_ms, &last_ms, now_ms, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		return false;
+	}
+	return rw_fetch_anisette_headers() != nil;
+}
+
 static void (*orig_svc_sync)(id, SEL, id, id, void (^)(BOOL, NSError *));
 static void
 hook_svc_sync(id self, SEL _cmd, id ctx, id simData, void (^completion)(BOOL, NSError *))
@@ -7650,15 +7670,7 @@ hook_svc_sync(id self, SEL _cmd, id ctx, id simData, void (^completion)(BOOL, NS
 	if (completion != nil && rw_anisette_configured_url() != nil) {
 		void (^cb)(BOOL, NSError *) = [completion copy];
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-			if (rw_fetch_anisette_headers() != nil) {
-				cb(YES, nil);
-				return;
-			}
-			if (orig_svc_sync != NULL) {
-				orig_svc_sync(self, _cmd, ctx, simData, cb);
-			} else {
-				cb(NO, nil);
-			}
+			cb(rw_anisette_resync(), nil);
 		});
 		return;
 	}
@@ -7698,15 +7710,7 @@ hook_nat_sync(id self, SEL _cmd, id simData, void (^completion)(BOOL, NSError *)
 	if (completion != nil && rw_anisette_configured_url() != nil) {
 		void (^cb)(BOOL, NSError *) = [completion copy];
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-			if (rw_fetch_anisette_headers() != nil) {
-				cb(YES, nil);
-				return;
-			}
-			if (orig_nat_sync != NULL) {
-				orig_nat_sync(self, _cmd, simData, cb);
-			} else {
-				cb(NO, nil);
-			}
+			cb(rw_anisette_resync(), nil);
 		});
 		return;
 	}
