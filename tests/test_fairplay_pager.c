@@ -116,6 +116,43 @@ int main(void) {
         &reg, (int32_t)req.dev, 0, req.ino, req.file_size, req.cpu_type, req.cpu_subtype);
     assert(looked == handle1);
 
+    // Overlay mount (nullfs/bindfs) fallback: different fsid misses primary lookup,
+    // succeeds uniquely on (ino, file_size, cpu_type, cpu_subtype), and undoes the primary miss.
+    struct unixnu_fp_stats st_before;
+    unixnu_fp_export_uapi_stats(&reg, &st_before);
+    uint64_t miss_dev = unixnu_fp_lookup_handle_unlocked(
+        &reg, (int32_t)(req.dev + 1u), 0, req.ino, req.file_size, req.cpu_type, req.cpu_subtype);
+    assert(miss_dev == 0ULL);
+    uint64_t overlay_hit = unixnu_fp_lookup_handle_overlay_unlocked(
+        &reg, req.ino, req.file_size, req.cpu_type, req.cpu_subtype, true);
+    assert(overlay_hit == handle1);
+    struct unixnu_fp_stats st_after;
+    unixnu_fp_export_uapi_stats(&reg, &st_after);
+    assert(st_after.hit_attach == st_before.hit_attach + 1ULL);
+    assert(st_after.miss_attach == st_before.miss_attach);
+
+    // Overlay lookup rejects mismatched or zero file_size
+    assert(unixnu_fp_lookup_handle_overlay_unlocked(
+        &reg, req.ino, req.file_size + 4096ULL, req.cpu_type, req.cpu_subtype, false) == 0ULL);
+    assert(unixnu_fp_lookup_handle_overlay_unlocked(
+        &reg, req.ino, 0ULL, req.cpu_type, req.cpu_subtype, false) == 0ULL);
+
+    // Overlay lookup fails closed if two distinct fsids share the same (ino, file_size, cpu)
+    struct unixnu_fp_reg_req req_dup = req;
+    req_dup.dev = req.dev + 99u;
+    uint64_t handle_dup = 0ULL;
+    assert(unixnu_fp_registry_register_req(&reg, &req_dup, recs, &handle_dup) == UNIXNU_FP_OK);
+    assert(handle_dup != 0ULL && handle_dup != handle1);
+    assert(unixnu_fp_lookup_handle_overlay_unlocked(
+        &reg, req.ino, req.file_size, req.cpu_type, req.cpu_subtype, false) == 0ULL);
+    struct unixnu_fp_unreg_req ureq_dup;
+    memset(&ureq_dup, 0, sizeof(ureq_dup));
+    ureq_dup.magic = UNIXNU_FP_ABI_MAGIC;
+    ureq_dup.version = UNIXNU_FP_ABI_VERSION;
+    ureq_dup.dev = req_dup.dev;
+    ureq_dup.ino = req_dup.ino;
+    assert(unixnu_fp_registry_unregister_req(&reg, &ureq_dup, NULL) == UNIXNU_FP_OK);
+
     // Build expected plaintext & ciphertext for page 1 (offset 16384 + 4096 = 20480)
     const uint64_t page_off = 16384ULL + UNIXNU_FP_PAGE_SIZE;
     uint8_t work_rk[UNIXNU_FP_AES128_RK_BYTES];

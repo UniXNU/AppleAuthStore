@@ -204,6 +204,15 @@ unixnu_fp_text_crypter_create(struct pager_crypt_info *ci,
 	uint64_t fileid = 0ULL;
 	uint64_t file_size = 0ULL;
 	bool attr_ok = false;
+	bool is_overlay_mount = false;
+
+	if (vnode_mount(vp) != NULL) {
+		const char *fstype = vfs_statfs(vnode_mount(vp))->f_fstypename;
+		if (fstype != NULL &&
+		    (strcmp(fstype, "nullfs") == 0 || strcmp(fstype, "bindfs") == 0)) {
+			is_overlay_mount = true;
+		}
+	}
 
 	if (ga_err == 0 &&
 	    VATTR_IS_SUPPORTED(&va, va_fileid) &&
@@ -229,6 +238,11 @@ unixnu_fp_text_crypter_create(struct pager_crypt_info *ci,
 	uint64_t handle = unixnu_fp_lookup_handle_unlocked(
 	    &g_fp_reg, fsid0, 0, fileid, file_size,
 	    (uint32_t)cd->cputype, (uint32_t)cd->cpusubtype);
+	if (handle == 0ULL && is_overlay_mount) {
+		handle = unixnu_fp_lookup_handle_overlay_unlocked(
+		    &g_fp_reg, fileid, file_size,
+		    (uint32_t)cd->cputype, (uint32_t)cd->cpusubtype, true);
+	}
 	lck_rw_unlock_shared(&g_fp_rwlock);
 
 	if (handle == 0ULL) {
