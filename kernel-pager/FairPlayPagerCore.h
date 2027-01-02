@@ -2320,6 +2320,79 @@ unixnu_fp_lookup_handle_unlocked(UnixnuFpRegistry *reg,
 	return 0ULL;
 }
 
+/*
+ * Overlay-mount fallback lookup for XNU text_crypter_create() under caller's
+ * read lock (macOS nullfs/bindfs iOS/iPadOS App Store Wrapper mounts).
+ *
+ * macOS mounts /Applications/<App>.app/Wrapper/<App>.app via read-only nullfs
+ * under /private/var/folders/.../X/<UUID>/, replacing va_fsid with the virtual
+ * mount's fsid while preserving the underlying APFS va_fileid and va_data_size.
+ * Call this only after unixnu_fp_lookup_handle_unlocked() missed on a verified
+ * nullfs/bindfs mount.
+ *
+ * Requires file_size > 0 and an unambiguous match (matches == 1) on
+ * (fileid, file_size, cpu_type, cpu_subtype [or masked subtype]).
+ */
+static inline uint64_t
+unixnu_fp_lookup_handle_overlay_unlocked(UnixnuFpRegistry *reg,
+    uint64_t fileid, uint64_t file_size, uint32_t cpu_type, uint32_t cpu_subtype,
+    bool undo_primary_miss)
+{
+	if (reg == NULL || fileid == 0ULL || file_size == 0ULL) {
+		return 0ULL;
+	}
+	uint32_t limit = reg->max_entries;
+	if (limit > UNIXNU_FP_MAX_ENTRIES) {
+		limit = UNIXNU_FP_MAX_ENTRIES;
+	}
+	const UnixnuFpEntry *exact = NULL;
+	uint32_t exact_matches = 0u;
+	const UnixnuFpEntry *masked = NULL;
+	uint32_t masked_matches = 0u;
+	const UnixnuFpEntry *sole = NULL;
+	uint32_t inode_matches = 0u;
+	uint32_t masked_sub = cpu_subtype & UNIXNU_FP_SUBTYPE_MASK;
+
+	for (uint32_t i = 0u; i < limit; i++) {
+		const UnixnuFpEntry *cur = reg->slots[i];
+		if (cur == NULL || cur->key.fileid != fileid) {
+			continue;
+		}
+		if (cur->file_size == 0ULL || cur->file_size != file_size) {
+			continue;
+		}
+		inode_matches++;
+		sole = cur;
+		if (cpu_type != 0u && cur->cpu_type == cpu_type) {
+			if (cur->cpu_subtype == cpu_subtype) {
+				exact = cur;
+				exact_matches++;
+			} else if ((cur->cpu_subtype & UNIXNU_FP_SUBTYPE_MASK) == masked_sub) {
+				masked = cur;
+				masked_matches++;
+			}
+		}
+	}
+
+	const UnixnuFpEntry *chosen = NULL;
+	if (exact_matches == 1u) {
+		chosen = exact;
+	} else if (exact_matches == 0u && masked_matches == 1u) {
+		chosen = masked;
+	} else if (cpu_type == 0u && inode_matches == 1u) {
+		chosen = sole;
+	}
+
+	if (chosen != NULL) {
+		if (undo_primary_miss) {
+			(void)__atomic_fetch_sub(&reg->stats.miss_attach, 1ULL, __ATOMIC_RELAXED);
+		}
+		(void)__atomic_fetch_add(&reg->stats.hit_attach, 1ULL, __ATOMIC_RELAXED);
+		return chosen->handle;
+	}
+	return 0ULL;
+}
+
 static inline uint64_t
 unixnu_fp_registry_lookup_handle(UnixnuFpRegistry *reg,
     int32_t fsid_val0, int32_t fsid_val1, uint64_t fileid, uint64_t file_size,
