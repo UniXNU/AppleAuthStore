@@ -891,6 +891,43 @@ https_apple_request(NSString *method, NSString *urlStr, NSDictionary<NSString *,
 // ============================================================================
 // Persistent Clean-Room ADI / Store AMD / Store MD / KBSYNC State Manager
 // ============================================================================
+#define FUXI_STORE_ALIGN_PATH "/private/var/db/unixnu-auth/store_align.txt"
+
+static std::string
+fuxi_store_align_mode_read(void)
+{
+    int fd = open(FUXI_STORE_ALIGN_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return "guid";
+    }
+    char raw[65];
+    ssize_t n = read(fd, raw, sizeof(raw) - 1u);
+    close(fd);
+    if (n <= 0) {
+        return "none";
+    }
+    std::string out;
+    for (ssize_t i = 0; i < n && out.size() < 64u; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c - 'A' + 'a');
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == ',' || c == '_' || c == '-') {
+            out.push_back((char)c);
+        } else {
+            return "none";
+        }
+    }
+    if (out.empty() || out == "none") {
+        return "none";
+    }
+    return out;
+}
+
 struct AnisetteState {
     // Lock hierarchy (strictly outer -> inner): gsa_prov_mu or store_prov_mu BEFORE mu.
     // mu protects ONLY fast in-memory state and local file commits; it is NEVER held across
@@ -1902,19 +1939,22 @@ struct AnisetteState {
         size_t md_cnt = md_profiles.size();
         const char *aplat = prov ? fuxi_ani_platform_name(platform_of_profile(*profile)) : "none";
         std::string ri = json_escape(routing_info);
+        std::string sg = json_escape(store_guid);
         uint64_t gh = gsa_hits, sh = store_hits, kh = kbsync_hits;
         pthread_mutex_unlock(&mu);
         std::string ver = json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
-        char buf[640];
+        std::string align = json_escape(fuxi_store_align_mode_read());
+        char buf[1024];
         snprintf(buf, sizeof(buf),
                  "{\"status\":\"ok\",\"engine\":\"redwood-apple-auth\","
                  "\"provisioned\":%s,\"adi_platform\":\"%s\",\"store_provisioned\":%s,"
                  "\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"login_code\":true,"
                  "\"gsa_hits\":%llu,\"store_hits\":%llu,\"kbsync_hits\":%llu,"
+                 "\"store_guid\":\"%s\",\"store_align\":\"%s\","
                  "\"rinfo\":\"%s\",\"version\":\"%s\"}",
                  prov ? "true" : "false", aplat, sprov ? "true" : "false", md_cnt,
                  (unsigned long long)gh, (unsigned long long)sh, (unsigned long long)kh,
-                 ri.c_str(), ver.c_str());
+                 sg.c_str(), align.c_str(), ri.c_str(), ver.c_str());
         return std::string(buf);
     }
 };
